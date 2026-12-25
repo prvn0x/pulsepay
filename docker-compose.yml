@@ -1,0 +1,143 @@
+name: pulsepay
+
+x-app: &app
+  build: ./backend
+  image: pulsepay-backend:local
+  restart: unless-stopped
+  environment: &app-env
+    PULSEPAY_DATABASE_URL: postgresql://pulsepay:pulsepay@postgres:5432/pulsepay
+    PULSEPAY_REDIS_URL: redis://redis:6379/0
+    PULSEPAY_LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  deploy: &app-limits
+    resources:
+      limits:
+        memory: 256M
+        cpus: "0.5"
+  depends_on: &app-deps
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+
+x-http-health: &http-health
+  test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
+  interval: 10s
+  timeout: 5s
+  retries: 6
+  start_period: 10s
+
+services:
+  postgres:
+    image: postgres:16
+    command:
+      - postgres
+      - -c
+      - max_connections=25
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=320MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=48MB
+      - -c
+      - autovacuum_max_workers=2
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - wal_compression=on
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - max_parallel_workers_per_gather=0
+    environment:
+      POSTGRES_USER: pulsepay
+      POSTGRES_PASSWORD: pulsepay
+      POSTGRES_DB: pulsepay
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulsepay -d pulsepay -h 127.0.0.1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  redis:
+    image: redis:7-alpine
+    # Holds caches and telemetry only. Entries with a TTL may be evicted, mock modes may not
+    # (a restart resets them to 200).
+    command: redis-server --maxmemory 96mb --maxmemory-policy volatile-lru --save "" --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  migrate:
+    <<: *app
+    command: ["python", "-m", "pulsepay", "migrate"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    command: ["python", "-m", "pulsepay", "api"]
+    ports:
+      - "${API_PORT:-8000}:8000"
+    volumes:
+      - uploads:/var/lib/pulsepay/uploads
+    healthcheck: *http-health
+
+  batch-worker:
+    <<: *app
+    command: ["python", "-m", "pulsepay", "batch-worker"]
+    volumes:
+      - uploads:/var/lib/pulsepay/uploads
+    stop_grace_period: 20s
+
+  webhook-worker:
+    <<: *app
+    command: ["python", "-m", "pulsepay", "webhook-worker"]
+    environment:
+      <<: *app-env
+      # Demo values: events are given up after about 30 s, so failures can be seen and replayed.
+      # The defaults in config.py keep retrying for about two hours.
+      PULSEPAY_WEBHOOK_MAX_ATTEMPTS: ${WEBHOOK_MAX_ATTEMPTS:-6}
+      PULSEPAY_WEBHOOK_BACKOFF_BASE_S: ${WEBHOOK_BACKOFF_BASE_S:-1}
+    stop_grace_period: 20s
+
+  mock-receiver:
+    <<: *app
+    command: ["python", "-m", "pulsepay", "mock-receiver"]
+    healthcheck: *http-health
+
+  web:
+    build: ./frontend
+    image: pulsepay-web:local
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+
+volumes:
+  postgres-data:
+  uploads:
